@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-parent</artifactId>
+    <version>3.5.0</version>
+    <relativePath/>
+  </parent>
+  <groupId>io.preview</groupId>
+  <artifactId>preview-spring-boot-starter</artifactId>
+  <version>1.0.0</version>
+  <properties><java.version>17</java.version></properties>
+  <dependencies>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-web</artifactId>
+    </dependency>
+  </dependencies>
+  <build>
+    <resources>
+      <resource><directory>src/main/resources</directory></resource>
+      <!-- 前端资源直接取自仓库里的 static/，打进 jar 后由 Spring Boot 自动提供 -->
+      <resource>
+        <directory>../static</directory>
+        <targetPath>META-INF/resources/preview</targetPath>
+      </resource>
+    </resources>
+  </build>
+</project>
