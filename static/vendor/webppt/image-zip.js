@@ -1,3 +1,4 @@
+/* Modified by gopreview, see THIRD_PARTY_NOTICES.md */
 import { slideToPng as $ } from "./core.js";
 var x = Uint8Array, D = Uint16Array, Z = Int32Array, k = new x([
   0,

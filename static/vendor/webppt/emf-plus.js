@@ -1,3 +1,4 @@
+/* Modified by gopreview, see THIRD_PARTY_NOTICES.md */
 import { metafileToSvg as Xt, setMetafileDecoder as Ut } from "./core.js";
 import { zlibSync as Ht } from "../fflate/browser.js";
 let Wt = 0;

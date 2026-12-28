@@ -1,3 +1,4 @@
+/* Modified by gopreview, see THIRD_PARTY_NOTICES.md */
 import { MODEL_SOURCE_MODULE_PROTOCOL as e, assertCompanionRuntime as t } from "../ooxml/internal-companion.mjs";
 //#region ../core/src/internal/bundled-asset-url.ts
 function n() {

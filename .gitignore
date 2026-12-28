@@ -1,9 +1,1 @@
-.DS_Store
-/previewd
-/previewd.exe
-/coverage.out
-**/target/
-.idea/
-.vscode/
-.env
-.env.*
+

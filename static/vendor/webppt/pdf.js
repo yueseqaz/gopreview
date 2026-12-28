@@ -1,3 +1,4 @@
+/* Modified by gopreview, see THIRD_PARTY_NOTICES.md */
 import { slideToPng as w } from "./core.js";
 import { g, h as b, s as E, P } from "./document-Sjh4KWFC.js";
 const l = 32767;

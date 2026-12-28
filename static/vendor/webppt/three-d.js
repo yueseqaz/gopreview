@@ -1,3 +1,4 @@
+/* Modified by gopreview, see THIRD_PARTY_NOTICES.md */
 import { setShape3DRenderer as V } from "./core.js";
 const C = {
   isometricBottomDown: [35.4, 314.7, 299.8, 0, 0, 0, 0, 0, 0, 0, 0],

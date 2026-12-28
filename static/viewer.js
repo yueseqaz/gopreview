@@ -1,352 +1,365 @@
-// 所有解析和渲染都在浏览器内完成，渲染库位于 vendor/，按需加载。
-const view = document.getElementById('view');
-const notice = document.getElementById('notice');
+// 预览框架：文件生命周期、统一工具栏和错误兜底。具体格式见 engines/。
+import { el, lib, asset } from './core.js';
+import { engineFor, detect } from './registry.js';
+import { printDocument, clearPrint } from './print.js';
+import { thumbnails } from './thumbs.js';
+
+const $ = (id) => document.getElementById(id);
+const view = $('view');
+const notice = $('notice');
+const warn = (msg) => { $('noticeText').textContent = msg; notice.hidden = !msg; };
+$('noticeClose').onclick = () => warn('');
+const thumbs = thumbnails($('thumbs'), () => active.pages);
+
+const params = new URLSearchParams(location.search);
+// 按钮开关：服务端配置决定上限，页面地址或 postMessage 只能进一步关闭。
+const options = { download: params.get('download') !== '0', print: params.get('print') !== '0' };
+if (params.get('toolbar') === '0') document.documentElement.classList.add('bare');
+if (['dark', 'light'].includes(params.get('theme'))) document.documentElement.dataset.theme = params.get('theme');
+// 通知嵌入方当前状态。内容只有状态和文件名。
+const tell = (type, detail) => { if (parent !== window) parent.postMessage({ type: 'preview:' + type, ...detail }, '*'); };
+
 // 上限来自 config.json，调大后浏览器内存占用会随之增加。
-const config = fetch(new URL('./config.json', import.meta.url))
+// 按页面地址请求（不带版本号前缀），并带上文件名供服务端按权限返回。
+const config = fetch('config.json' + location.search)
   .then((r) => (r.ok ? r.json() : {}))
   .catch(() => ({}))
-  .then((c) => ({ maxFileMB: 200, maxRows: 500000, maxCells: 4000000, ...c }));
-let limits;
-const GiB = 1024 ** 3;
-const officeOptions = () => ({
-  resourceLimits: { maxArchiveEntryBytes: GiB, maxTotalInflatedBytes: 2 * GiB },
-});
-const sheetOptions = () => ({
-  ...officeOptions(),
-  xlsxWorksheetLimits: {
-    maxRows: limits.maxRows,
-    maxCells: limits.maxCells,
-    maxOwnedUtf8Bytes: GiB / 2,
-    maxJsonBytes: GiB,
-  },
-});
-
-const el = (tag, className, text) => {
-  const e = document.createElement(tag);
-  if (className) e.className = className;
-  if (text !== undefined) e.textContent = text;
-  return e;
-};
-const warn = (msg) => { notice.textContent = msg; notice.hidden = !msg; };
-const lib = (p) => new URL('./vendor/' + p, import.meta.url).href;
-
-async function pdf(data, root) {
-  const pdfjs = await import(lib('pdfjs/pdf.min.mjs'));
-  pdfjs.GlobalWorkerOptions.workerSrc = lib('pdfjs/pdf.worker.min.mjs');
-  const task = pdfjs.getDocument({
-    data, cMapUrl: lib('pdfjs/cmaps/'), cMapPacked: true,
-    standardFontDataUrl: lib('pdfjs/standard_fonts/'), wasmUrl: lib('pdfjs/wasm/'), iccUrl: lib('pdfjs/iccs/'),
-  });
-  const doc = await task.promise;
-  const first = (await doc.getPage(1)).getViewport({ scale: 1.35 });
-  // 只渲染滚动到附近的页面。
-  const io = new IntersectionObserver((entries) => entries.forEach(async ({ target, isIntersecting }) => {
-    if (!isIntersecting) return;
-    io.unobserve(target);
-    const page = await doc.getPage(Number(target.dataset.page));
-    const vp = page.getViewport({ scale: 1.35 });
-    target.style.width = vp.width + 'px';
-    target.style.aspectRatio = `${vp.width}/${vp.height}`;
-    const ratio = Math.min(devicePixelRatio || 1, 2);
-    const canvas = el('canvas');
-    canvas.width = vp.width * ratio;
-    canvas.height = vp.height * ratio;
-    target.append(canvas);
-    await page.render({ canvas, viewport: vp, transform: [ratio, 0, 0, ratio, 0, 0] }).promise;
-  }), { root, rootMargin: '800px' });
-  for (let i = 1; i <= doc.numPages; i++) {
-    const box = el('div', 'page');
-    box.dataset.page = i;
-    box.style.width = first.width + 'px';
-    box.style.aspectRatio = `${first.width}/${first.height}`;
-    root.append(box);
-    io.observe(box);
-  }
-  return () => { io.disconnect(); task.destroy(); };
-}
-
-// OFD（电子发票、公文）。引擎是 UMD 脚本，加载后挂在 window.OFDRWViewer。
-let ofdEngine;
-function loadOfd() {
-  ofdEngine ??= new Promise((resolve, reject) => {
-    const script = document.createElement('script');
-    script.src = lib('ofd/ofdrw-viewer-engine.min.js');
-    script.onload = () => resolve(window.OFDRWViewer);
-    script.onerror = () => { ofdEngine = undefined; reject(new Error('OFD 组件加载失败')); };
-    document.head.append(script);
-  });
-  return ofdEngine;
-}
-
-// 很多 OFD 不嵌入字体，而引擎本身不带任何字体，需要提供兜底。
-let ofdFonts;
-function loadOfdFonts() {
-  ofdFonts ??= Promise.all(['vendor/pdfjs/standard_fonts/LiberationSans-Regular.ttf', 'fonts/DroidSansFallbackFull.ttf']
-    .map(async (path) => {
-      const r = await fetch(new URL('./' + path, import.meta.url));
-      if (!r.ok) throw new Error('字体加载失败');
-      return { data: new Uint8Array(await r.arrayBuffer()) };
-    }))
-    .catch((e) => { ofdFonts = undefined; throw e; });
-  return ofdFonts;
-}
-
-async function ofd(data, root) {
-  const { OFDDocument } = await loadOfd();
-  const doc = await OFDDocument.open({
-    source: { kind: 'arraybuffer', data },
-    defaultFonts: await loadOfdFonts(),
-  });
-  const count = doc.numPages ?? doc.pageCount;
-  if (!count) throw new Error('OFD 文件中没有页面');
-  const draw = async (index, box) => {
-    const page = await doc.getPage(index);
-    const viewport = page.getViewport({ dpi: 110 * Math.min(devicePixelRatio || 1, 2) });
-    const canvas = el('canvas');
-    canvas.width = Math.ceil(viewport.width);
-    canvas.height = Math.ceil(viewport.height);
-    await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-    box.style.width = page.getViewport({ dpi: 110 }).width + 'px';
-    box.style.aspectRatio = `${canvas.width}/${canvas.height}`;
-    box.replaceChildren(canvas);
-  };
-  const boxes = Array.from({ length: count }, () => el('div', 'page'));
-  root.append(...boxes);
-  // 第一页立即渲染以便尽早发现错误，其余滚动到附近再画。
-  await draw(0, boxes[0]);
-  for (const box of boxes.slice(1)) Object.assign(box.style, { width: boxes[0].style.width, aspectRatio: boxes[0].style.aspectRatio });
-  const io = new IntersectionObserver((entries) => entries.forEach(({ target, isIntersecting }) => {
-    if (!isIntersecting) return;
-    io.unobserve(target);
-    draw(boxes.indexOf(target), target).catch((e) => { console.error(e); target.textContent = '本页无法显示'; });
-  }), { root, rootMargin: '800px' });
-  boxes.slice(1).forEach((b) => io.observe(b));
-  return () => { io.disconnect(); doc.close(); };
-}
-
-// Word / PowerPoint：docx、pptx 及旧版 doc、ppt 走同一套渲染器。
-async function scrolling(kind, data, root, ext) {
-  const Name = kind === 'docx' ? 'DocxScrollViewer' : 'PptxScrollViewer';
-  const module = await import(lib(`ooxml/${kind}.mjs`));
-  const options = officeOptions();
-  if (ext === 'doc') options.legacyDoc = (await import(lib('legacy/doc.mjs'))).legacyDoc;
-  if (ext === 'ppt') options.legacyPpt = (await import(lib('legacy/ppt.mjs'))).legacyPpt;
-  if (ext === 'odt') options.odt = (await import(lib('odf/odt.mjs'))).odt;
-  if (ext === 'odp') options.odp = (await import(lib('odf/odp.mjs'))).odp;
-  const viewer = new module[Name](root, options);
-  await viewer.load(data);
-  return () => viewer.destroy();
-}
-
-function decodeText(data) {
-  const b = new Uint8Array(data);
-  if (b[0] === 0xff && b[1] === 0xfe) return new TextDecoder('utf-16le').decode(b);
-  if (b[0] === 0xfe && b[1] === 0xff) return new TextDecoder('utf-16be').decode(b);
-  try { return new TextDecoder('utf-8', { fatal: true }).decode(b); }
-  catch { return new TextDecoder('gb18030').decode(b); }
-}
-
-async function spreadsheet(data, root, ext) {
-  const { XlsxViewer, XlsxSheetViewer } = await import(lib('ooxml/xlsx.mjs'));
-  if (ext === 'csv' || ext === 'tsv') {
-    // 先统一成 UTF-8，兼容中文 Excel 常见的 GBK CSV。
-    const bytes = new TextEncoder().encode(decodeText(data));
-    const canvas = el('canvas', 'full');
-    root.append(canvas);
-    const sheet = new XlsxSheetViewer(canvas, sheetOptions());
-    await sheet.load(bytes.buffer, { format: ext });
-    return () => sheet.destroy();
-  }
-  const options = sheetOptions();
-  if (ext === 'xls') options.legacyXls = (await import(lib('legacy/xls.mjs'))).legacyXls;
-  if (ext === 'ods') options.ods = (await import(lib('odf/ods.mjs'))).ods;
-  const viewer = new XlsxViewer(root, options);
-  await viewer.load(data);
-  return () => viewer.destroy();
-}
-
-// 旧版格式：主渲染器不支持某些文件结构时，换用专门的解析库。
-async function legacyFallback(ext, data, root) {
-  if (ext === 'doc') {
-    const { parseMsDocToHtml, mountMsDoc } = await import(lib('msdoc/index.js'));
-    const rendered = await parseMsDocToHtml(data);
-    const paper = el('div', 'paper legacy-doc');
-    root.append(paper);
-    mountMsDoc(paper, rendered);
-    for (const a of paper.querySelectorAll('a[href]')) { a.target = '_blank'; a.rel = 'noopener noreferrer'; }
-    return () => {};
-  }
-  const { parse, slideToSvgFile } = await import(lib('webppt/core.js'));
-  const deck = await parse(data);
-  const urls = [];
-  // 以 <img> 显示 SVG：其中的任何脚本都不会执行。
-  for (const slide of deck.slides) {
-    const svg = await slideToSvgFile(deck, slide);
-    const img = el('img', 'page slide');
-    img.src = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
-    urls.push(img.src);
-    root.append(img);
-  }
-  return () => urls.forEach((u) => URL.revokeObjectURL(u));
-}
-
-const images = { png: 'png', jpg: 'jpeg', jpeg: 'jpeg', gif: 'gif', webp: 'webp', bmp: 'bmp', svg: 'svg+xml', ico: 'x-icon', avif: 'avif' };
-const media = {
-  mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', m4a: 'audio/mp4', aac: 'audio/aac', flac: 'audio/flac',
-  mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime',
-};
-const archives = ['zip', 'jar', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz'];
-// 同类格式归并到主渲染器；wps/et/dps 是 WPS 文字、表格、演示。
-const aliases = {
-  docm: 'docx', dotx: 'docx', dotm: 'docx', dot: 'doc', wps: 'doc',
-  xltx: 'xlsx', xltm: 'xlsx', xlt: 'xls', et: 'xls',
-  pptm: 'pptx', ppsx: 'pptx', potx: 'pptx', pps: 'ppt', pot: 'ppt', dps: 'ppt',
-};
-
-// 扩展名和实际内容不符很常见（如 docx 被改名成 doc），按文件头纠正。
-function detect(name, data) {
-  const ext = name.split('.').pop().toLowerCase();
-  const kind = aliases[ext] || ext;
-  const head = new Uint8Array(data, 0, Math.min(4, data.byteLength));
-  const zip = head[0] === 0x50 && head[1] === 0x4b;
-  const ole = head[0] === 0xd0 && head[1] === 0xcf;
-  if (zip && ['doc', 'xls', 'ppt'].includes(kind)) return kind + 'x';
-  if (ole && ['docx', 'xlsx', 'pptx'].includes(kind)) return kind.slice(0, -1);
-  return kind;
-}
-
-function looksLikeText(data) {
-  return data.byteLength < 2 * 1024 * 1024 && !new Uint8Array(data, 0, Math.min(8000, data.byteLength)).includes(0);
-}
-
-const humanSize = (n) => (n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB');
-
-async function archive(name, data, root, back) {
-  const { openArchive } = await import('./archive.js');
-  const pack = await openArchive(name, data);
-  const box = el('div', 'paper files');
-  box.append(el('p', 'count', `共 ${pack.entries.length} 个文件，点击预览`));
-  for (const entry of pack.entries) {
-    const row = el('button', 'entry');
-    row.append(el('span', '', entry.name), el('small', '', humanSize(entry.size)));
-    row.onclick = async () => {
-      row.disabled = true;
-      try {
-        const inner = await entry.read();
-        preview(entry.name.split('/').pop(), inner, () => preview(name, data, back));
-      } catch (e) {
-        warn(`无法解压 ${entry.name}：${e.message}。可返回后下载整个压缩包。`);
-        showDownload(name, data);
-      }
-    };
-    box.append(row);
-  }
-  root.append(box);
-  return () => pack.close();
-}
-
-async function render(ext, data, root, name, back) {
-  if (ext === 'pdf') return pdf(data, root);
-  if (ext === 'ofd') return ofd(data, root);
-  if (['docx', 'doc', 'odt'].includes(ext)) return scrolling('docx', data, root, ext);
-  if (['pptx', 'ppt', 'odp'].includes(ext)) return scrolling('pptx', data, root, ext);
-  if (['xlsx', 'xlsm', 'xls', 'ods', 'csv', 'tsv'].includes(ext)) return spreadsheet(data, root, ext);
-  if (archives.includes(ext)) return archive(name, data, root, back);
-  if (images[ext] || media[ext]) {
-    const type = images[ext] ? 'image/' + images[ext] : media[ext];
-    const node = el(images[ext] ? 'img' : type.split('/')[0], 'page');
-    node.controls = true;
-    const url = URL.createObjectURL(new Blob([data], { type }));
-    await new Promise((resolve, reject) => {
-      node.onload = node.onloadedmetadata = resolve;
-      node.onerror = () => reject(new Error('浏览器无法解码该文件'));
-      node.src = url;
-      root.append(node);
-    });
-    return () => URL.revokeObjectURL(url);
-  }
-  if (looksLikeText(data)) root.append(el('div', 'paper', decodeText(data)));
-  else throw new Error('暂不支持预览 .' + ext);
-}
-
-// 打不开时的兜底：下载原文件。
-function showDownload(name, data) {
-  const a = el('a', 'download', '下载原文件');
-  a.href = URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' }));
-  a.download = name;
-  notice.append(' ', a);
-  return a;
-}
+  .then((c) => ({ download: true, print: true, maxFileMB: 200, maxRows: 500000, maxCells: 4000000, ...c }));
+const allowed = (limits, key) => Boolean(limits?.[key] && options[key]);
 
 let current = 0;
-let dispose;
+let active = {};
+let downloadURL;
 
-export async function preview(name, data, back) {
+// 打开过程中的占位界面：纸张骨架、阶段文字和进度条。index.html 里有一份同样的静态版本。
+function loadingView() {
+  const box = el('div', 'loading');
+  box.setAttribute('role', 'status');
+  const paper = el('div', 'skeleton');
+  for (let i = 0; i < 9; i++) paper.append(el('i'));
+  const bar = el('div', 'progress');
+  bar.append(el('b'));
+  const label = el('p', '', '正在打开…');
+  box.append(paper, bar, label);
+  box.say = (value, done) => {
+    label.textContent = value;
+    bar.classList.toggle('known', done !== undefined);
+    if (done !== undefined) bar.firstChild.style.width = Math.round(done * 100) + '%';
+  };
+  return box;
+}
+
+// 引擎返回时画面可能还是空白（渲染在 Worker 里进行），等首屏真正出现再撤掉占位界面。
+function painted(root, timeout = 8000) {
+  const ready = () => [...root.querySelectorAll('canvas, img, svg, video, audio, .paper, .entry, table')].some((node) => {
+    if (node.tagName === 'IMG') return node.complete;
+    if (node.tagName !== 'CANVAS') return true;
+    if (!node.width || !node.height) return false;
+    // 缩小到几个像素检查是否已经画了内容。
+    const probe = el('canvas');
+    probe.width = probe.height = 8;
+    const context = probe.getContext('2d', { willReadFrequently: true });
+    context.drawImage(node, 0, 0, 8, 8);
+    return context.getImageData(0, 0, 8, 8).data.some((v, i) => i % 4 === 3 && v > 0);
+  });
+  return new Promise((resolve) => {
+    const start = performance.now();
+    const check = () => {
+      let done = false;
+      try { done = ready(); } catch { done = true; }
+      if (done || performance.now() - start > timeout) resolve();
+      else setTimeout(check, 30);
+    };
+    check();
+  });
+}
+
+// 下载文件的同时预取渲染库，两者并行。
+const HEAVY = {
+  docx: ['ooxml/docx.mjs', 'ooxml/docx_parser_bg.wasm'],
+  pptx: ['ooxml/pptx.mjs', 'ooxml/pptx_parser_bg.wasm'],
+  xlsx: ['ooxml/xlsx.mjs', 'ooxml/xlsx_parser_bg.wasm'],
+  pdf: ['pdfjs/pdf.min.mjs', 'pdfjs/pdf.worker.min.mjs'],
+};
+function warm(ext) {
+  engineFor(ext).catch(() => {});
+  for (const path of HEAVY[ext] ?? []) fetch(lib(path)).then((r) => r.arrayBuffer()).catch(() => {});
+}
+
+// 读取响应并报告进度。
+async function download(response, progress) {
+  // 压缩传输时 Content-Length 是压缩后的大小，要用原始大小。
+  const total = Number(response.headers.get('X-File-Size') || response.headers.get('Content-Length'));
+  if (!total || !response.body) return response.arrayBuffer();
+  const data = new Uint8Array(total);
+  let got = 0;
+  for (const reader = response.body.getReader(); ;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (got + value.length > total) throw new Error('文件大小与服务端声明不一致');
+    data.set(value, got);
+    got += value.length;
+    progress(got / total);
+  }
+  return got === total ? data.buffer : data.buffer.slice(0, got);
+}
+
+// source 为 { data } 或 { url }（服务端文件，需要时才下载）。
+async function show(name, source, back) {
   const id = ++current;
-  dispose?.();
-  dispose = undefined;
-  document.getElementById('title').textContent = name;
+  clearPrint();
+  thumbs.clear();
+  active.destroy?.();
+  active = {};
+  if (downloadURL?.startsWith('blob:')) URL.revokeObjectURL(downloadURL);
+  downloadURL = undefined;
+  $('title').textContent = name;
   document.title = name;
+  describe(name, source.data);
   warn('');
-  const backButton = document.getElementById('back');
-  backButton.hidden = !back;
-  backButton.onclick = back || null;
+  $('back').hidden = !back;
+  $('back').onclick = back || null;
+  toolbar();
   delete view.dataset.state;
   const root = el('div', 'full');
   root.style.overflow = 'auto';
-  view.replaceChildren(root);
-  const ext = detect(name, data);
+  const loading = loadingView();
+  view.replaceChildren(root, loading);
+  let limits;
+  // 文件请求和配置请求同时发出，少等一个来回。
+  const named = name.split('.').pop().toLowerCase();
+  const request = !source.data && named !== 'pdf' ? fetch(source.url) : undefined;
+  request?.catch(() => {});
+  if (request) warm(named);
   try {
     limits = await config;
-    if (data.byteLength > limits.maxFileMB * 1024 * 1024) throw new Error(`文件超过 ${limits.maxFileMB}MB`);
-    let cleanup, fallback = false;
-    try {
-      // 渲染器会接管缓冲区，这里传副本，保留原数据给后备解析器。
-      cleanup = await render(ext, data.slice(0), root, name, back);
-    } catch (e) {
-      if (ext !== 'doc' && ext !== 'ppt') throw e;
-      if (id !== current) return;
-      root.replaceChildren();
-      cleanup = await legacyFallback(ext, data, root);
-      fallback = true;
+    let { data, url } = source;
+    const tooBig = () => new Error(`文件超过 ${limits.maxFileMB}MB`);
+    let ext = data ? detect(name, data) : name.split('.').pop().toLowerCase();
+    // 只有 PDF 能按需分块读取，其余格式需要完整内容。
+    if (!request) warm(ext);
+    if (!data && ext !== 'pdf') {
+      const r = await (request ?? fetch(url));
+      if (!r.ok) throw new Error('无法读取文件（HTTP ' + r.status + '）');
+      data = await download(r, (done) => id === current && loading.say(`正在下载 ${Math.floor(done * 100)}%`, done));
+      describe(name, data);
+      loading.say('正在解析…');
+      ext = detect(name, data);
     }
-    if (id !== current) return cleanup?.();
-    dispose = cleanup;
-    if (fallback) warn(`此 .${ext} 文件使用兼容模式显示，版式可能与原文件有出入`);
-    else if (['doc', 'ppt', 'xls'].includes(ext)) warn(`旧版 .${ext} 格式为实验性支持，个别版式可能与原文件有出入`);
+    if (id !== current) return;
+    downloadURL = url ?? URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' }));
+    if (data && data.byteLength > limits.maxFileMB * 1024 * 1024) throw tooBig();
+    const engine = await engineFor(ext);
+    const result = await engine({
+      name, ext, root, data, url: data ? undefined : url, limits, warn,
+      open: (n, d) => show(n, { data: d }, () => show(name, data ? { data } : { url }, back)),
+    });
+    if (id !== current) return result.destroy?.();
+    active = result;
+    loading.say('正在渲染…');
+    await painted(root);
+    if (id !== current) return;
+    loading.classList.add('done');
+    setTimeout(() => loading.remove(), 200);
+    toolbar(limits);
     view.dataset.state = 'ok';
+    tell('ready', { name });
+    // 大文档分批排版，全部排完后刷新总页数。
+    if (ext.startsWith('doc') && result.pages?.ready) {
+      // 排版完成前页数不全，打印按钮先置灰。
+      $('print').disabled = true;
+      result.pages.ready().catch(() => {}).then(() => {
+        if (id !== current) return;
+        $('print').disabled = false;
+        refreshPager();
+      });
+    }
   } catch (e) {
     if (id !== current) return;
     console.error(e);
     view.dataset.state = 'error';
+    tell('error', { name });
     const box = el('div', 'hint');
     // 渲染库的报错是英文技术信息，只记到控制台。
     const reason = /[\u4e00-\u9fa5]/.test(e.message) ? e.message : '文件可能已损坏、加密，或包含暂不支持的内容';
     box.append(el('p', '', '无法预览：' + reason));
+    if (e.unreadable) downloadURL = undefined;
+    if (downloadURL && allowed(limits, 'download')) {
+      const a = el('a', 'download', '下载原文件');
+      a.href = downloadURL;
+      a.download = name;
+      box.append(a);
+    }
     view.replaceChildren(box);
-    box.append(showDownload(name, data));
   }
 }
 
-document.getElementById('file').onchange = async (e) => {
-  const f = e.target.files[0];
-  if (f) preview(f.name, await f.arrayBuffer());
+const COLORS = {
+  word: 'doc docx docm dot dotx dotm odt rtf wps', sheet: 'xls xlsx xlsm xlt xltx xltm ods csv tsv et',
+  slide: 'ppt pptx pptm pps ppsx pot potx odp dps', pdf: 'pdf ofd', image: 'png jpg jpeg gif webp bmp svg ico avif',
+  media: 'mp3 wav ogg m4a aac flac mp4 webm mov', pack: 'zip jar rar 7z tar gz tgz bz2 xz',
 };
+
+// 标题栏的类型角标和文件大小。
+function describe(name, data) {
+  const ext = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
+  const badge = $('badge');
+  badge.hidden = !ext;
+  badge.textContent = ext.slice(0, 4).toUpperCase();
+  badge.dataset.kind = Object.keys(COLORS).find((k) => COLORS[k].split(' ').includes(ext)) ?? 'other';
+  const n = data?.byteLength;
+  $('meta').textContent = n === undefined ? '' : n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
+}
+
+function refreshPager() {
+  const pages = active.pages;
+  const count = pages?.count() ?? 0;
+  $('pager').hidden = $('side').hidden = count < 2;
+  if (count < 2) return;
+  const at = pages.current();
+  $('total').textContent = '/ ' + count;
+  if (document.activeElement !== $('page')) $('page').value = at + 1;
+  $('prev').disabled = at <= 0;
+  $('next').disabled = at >= count - 1;
+  thumbs.mark(at, count);
+}
+
+let scrollFrame = 0;
+view.addEventListener('scroll', () => {
+  scrollFrame ||= requestAnimationFrame(() => { scrollFrame = 0; refreshPager(); });
+}, true);
+
+function go(index) {
+  const count = active.pages?.count() ?? 0;
+  if (!count) return;
+  active.pages.go(Math.min(count - 1, Math.max(0, index)));
+  requestAnimationFrame(refreshPager);
+}
+
+// 只显示当前引擎支持的按钮。
+let limitsNow;
+function toolbar(limits) {
+  limitsNow = limits;
+  $('zoom').hidden = !active.zoomIn;
+  $('search').hidden = !active.find;
+  $('print').disabled = false;
+  $('print').hidden = !(allowed(limits, 'print') && (active.pages || active.printSheets || active.flow));
+  $('query').value = '';
+  $('count').textContent = '';
+  searched = undefined;
+  const a = $('save');
+  a.hidden = !(allowed(limits, 'download') && downloadURL);
+  if (!a.hidden) Object.assign(a, { href: downloadURL, download: $('title').textContent });
+  refreshPager();
+}
+
+async function print() {
+  if ($('print').hidden || $('print').disabled) return;
+  try {
+    await printDocument(active);
+  } catch (e) {
+    console.error(e);
+    warn('打印失败：' + (/[\u4e00-\u9fa5]/.test(e.message) ? e.message : '生成打印页面时出错'));
+  }
+}
+
+$('print').onclick = print;
+$('prev').onclick = () => go(active.pages.current() - 1);
+$('next').onclick = () => go(active.pages.current() + 1);
+$('page').onfocus = (e) => e.target.select();
+$('page').onkeydown = (e) => {
+  if (e.key !== 'Enter') return;
+  const n = parseInt(e.target.value, 10);
+  e.target.blur();
+  if (n) go(n - 1);
+};
+$('page').onblur = () => refreshPager();
+$('side').onclick = () => { thumbs.toggle(); refreshPager(); };
+$('theme').onclick = () => {
+  const theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = theme;
+  try { localStorage.setItem('preview-theme', theme); } catch { /* 隐私模式下忽略 */ }
+};
+$('zoomIn').onclick = () => active.zoomIn?.();
+$('zoomOut').onclick = () => active.zoomOut?.();
+$('fit').onclick = () => active.fit?.();
+$('full').hidden = !document.fullscreenEnabled;
+$('full').onclick = () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen());
+
+let searched;
+$('query').onkeydown = async (e) => {
+  if (e.key !== 'Enter' || !active.find) return;
+  const q = e.target.value.trim();
+  if (q && q === searched) return void (e.shiftKey ? active.findPrev() : active.findNext());
+  searched = q;
+  if (!q) return;
+  const n = await active.find(q);
+  $('count').textContent = n ? `${n} 处` : '无结果';
+};
+addEventListener('keydown', (e) => {
+  const command = e.ctrlKey || e.metaKey;
+  if (command && e.key.toLowerCase() === 'f' && active.find) {
+    e.preventDefault();
+    $('query').focus();
+  } else if (command && e.key.toLowerCase() === 'p' && !$('print').hidden) {
+    e.preventDefault();
+    print();
+  } else if (!command && !e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !$('pager').hidden
+      && !e.target.closest?.('input, dialog, video, audio')) {
+    go(active.pages.current() + (e.key === 'ArrowLeft' ? -1 : 1));
+  }
+});
+
+export const preview = (name, data) => show(name, { data });
+
+async function openLocal(f) {
+  if (f) preview(f.name, await f.arrayBuffer());
+}
+$('file').onchange = (e) => { openLocal(e.target.files[0]); e.target.value = ''; };
+
+// 拖放本地文件到页面上。
+addEventListener('dragover', (e) => {
+  if ($('pick').hidden || !e.dataTransfer.types.includes('Files')) return;
+  e.preventDefault();
+  view.classList.add('dropping');
+});
+addEventListener('dragleave', (e) => { if (!e.relatedTarget) view.classList.remove('dropping'); });
+addEventListener('drop', (e) => {
+  view.classList.remove('dropping');
+  if ($('pick').hidden || !e.dataTransfer.files.length) return;
+  e.preventDefault();
+  openLocal(e.dataTransfer.files[0]);
+});
 
 // 同源父页面可直接传入内存中的文件。
 addEventListener('message', (e) => {
   if (e.origin !== location.origin || e.data?.type !== 'preview') return;
+  if (e.data.download === false) options.download = false;
+  if (e.data.print === false) options.print = false;
   if (typeof e.data.name === 'string' && e.data.data instanceof ArrayBuffer) preview(e.data.name, e.data.data);
 });
 
-const file = new URLSearchParams(location.search).get('file');
+// file 以及临时签名参数原样转给 raw 接口。
+const file = params.get('file');
+// ?warm=docx,pdf：只把渲染库下载进缓存，供嵌入方在空闲时预热。
+for (const ext of (params.get('warm') ?? '').split(',').filter(Boolean).slice(0, 8)) warm(ext);
+function welcome() {
+  const box = el('div', 'welcome');
+  const card = el('label', 'drop');
+  card.htmlFor = 'file';
+  card.append(el('strong', '', '把文件拖到这里，或点击选择'), el('span', '', '文件只在浏览器内读取，不会上传'));
+  const kinds = el('div', 'kinds');
+  for (const [kind, text] of [['word', 'Word'], ['sheet', '表格'], ['slide', '幻灯片'], ['pdf', 'PDF / OFD'], ['image', '图片'], ['media', '音视频'], ['pack', '压缩包']]) {
+    const chip = el('span', 'badge', text);
+    chip.dataset.kind = kind;
+    kinds.append(chip);
+  }
+  card.append(kinds);
+  box.append(card);
+  view.replaceChildren(box);
+}
+if (!file) welcome();
 if (file) {
-  document.getElementById('pick').hidden = true;
-  view.replaceChildren(el('p', 'hint', '加载中…'));
-  fetch('raw?file=' + encodeURIComponent(file))
-    .then(async (r) => {
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      await preview(file.split('/').pop(), await r.arrayBuffer());
-    })
-    .catch((e) => view.replaceChildren(el('p', 'hint', '无法读取文件：' + e.message)));
+  $('pick').hidden = true;
+  show(file.split('/').pop(), { url: 'raw?' + params });
 }

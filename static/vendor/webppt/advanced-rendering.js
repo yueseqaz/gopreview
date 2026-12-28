@@ -1,3 +1,4 @@
+/* Modified by gopreview, see THIRD_PARTY_NOTICES.md */
 import { safeUnzipSync as m } from "./zip.js";
 let l, o;
 async function h(i) {

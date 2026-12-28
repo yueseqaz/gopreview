@@ -1,3 +1,4 @@
+/* Modified by gopreview, see THIRD_PARTY_NOTICES.md */
 import { safeUnzipSync as i } from "./zip.js";
 import { setChartExParser as o } from "./core.js";
 let a;

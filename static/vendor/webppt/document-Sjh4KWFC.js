@@ -1,3 +1,4 @@
+/* Modified by gopreview, see THIRD_PARTY_NOTICES.md */
 import { Unzlib as N, zlibSync as x } from "../fflate/browser.js";
 function v(o) {
   if (!(o != null && o.length)) return [];

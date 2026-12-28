@@ -1,3 +1,4 @@
+/* Modified by gopreview, see THIRD_PARTY_NOTICES.md */
 import { safeUnzipSync as un } from "./zip.js";
 const yt = /* @__PURE__ */ new Map([
   ["xml", "http://www.w3.org/XML/1998/namespace"]

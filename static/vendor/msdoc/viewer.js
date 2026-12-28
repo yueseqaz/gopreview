@@ -1,3 +1,4 @@
+/* Modified by gopreview, see THIRD_PARTY_NOTICES.md */
 import createDOMPurify from '../dompurify/purify.es.mjs';
 import { parseMsDoc } from './msdoc/parser.js';
 import { renderMsDoc } from './render/html.js';

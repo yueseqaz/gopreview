@@ -1,3 +1,4 @@
+/* Modified by gopreview, see THIRD_PARTY_NOTICES.md */
 import { renderSlideToSvg as bt, placeGroupChild as yt, renderElementToSvg as $t } from "./core.js";
 import { l as Z, P as B, i as ot, b as R, c as at, v as xt, d as vt, V as kt } from "./vector-image-input-DvER4vWX.js";
 import { p as W, a as Nt, g as Pt, h as At, s as Ft } from "./document-Sjh4KWFC.js";
